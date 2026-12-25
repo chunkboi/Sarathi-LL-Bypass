@@ -45,21 +45,29 @@ inline bool is_file_w(const wchar_t* path) {
     return nt::nt_is_file_w(path);
 }
 
-inline bool iequals_w(std::wstring_view a, std::wstring_view b) {
+inline wchar_t towlower_fast(wchar_t c) noexcept {
+    if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + 32);
+    if (c < 128) return c;
+    return static_cast<wchar_t>(std::towlower(c));
+}
+
+inline bool iequals_w(std::wstring_view a, std::wstring_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+        if (towlower_fast(a[i]) != towlower_fast(b[i])) return false;
     }
     return true;
 }
 
-inline bool contains_ci_w(std::wstring_view haystack, std::wstring_view needle) {
+inline bool contains_ci_w(std::wstring_view haystack, std::wstring_view needle) noexcept {
     if (needle.empty()) return true;
     if (haystack.size() < needle.size()) return false;
+    const wchar_t first = towlower_fast(needle[0]);
     for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (towlower_fast(haystack[i]) != first) continue;
         bool match = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) {
+        for (size_t j = 1; j < needle.size(); ++j) {
+            if (towlower_fast(haystack[i + j]) != towlower_fast(needle[j])) {
                 match = false;
                 break;
             }
@@ -67,6 +75,17 @@ inline bool contains_ci_w(std::wstring_view haystack, std::wstring_view needle) 
         if (match) return true;
     }
     return false;
+}
+
+inline bool is_dll_or_exe_w(std::wstring_view name) noexcept {
+    if (name.size() < 4) return false;
+    const wchar_t* e = name.data() + name.size() - 4;
+    if (e[0] != L'.') return false;
+    const wchar_t c1 = towlower_fast(e[1]);
+    const wchar_t c2 = towlower_fast(e[2]);
+    const wchar_t c3 = towlower_fast(e[3]);
+    return (c1 == L'd' && c2 == L'l' && c3 == L'l') ||
+           (c1 == L'e' && c2 == L'x' && c3 == L'e');
 }
 
 inline std::wstring join_path_w(std::wstring_view base, std::wstring_view child) {
@@ -200,6 +219,7 @@ inline std::wstring detect_seb_root() {
     std::wstring_view target
 ) {
     std::vector<std::wstring> queue;
+    queue.reserve(64);
     queue.push_back(root_dir);
 
     for (size_t qi = 0; qi < queue.size(); ++qi) {
@@ -241,8 +261,17 @@ inline std::wstring find_seb_dll(const std::wstring& root) {
     throw std::runtime_error("seb_x64.dll not found under " + win::wide_to_utf8(root));
 }
 
-inline std::string detect_seb_version(const std::wstring& root) {
+inline std::string detect_seb_version(const std::wstring& root, bool verify_signature = true) {
     std::wstring exe = find_seb_exe(root);
+    if (verify_signature) {
+        LONG st = 0;
+        std::string detail;
+        if (!win::verify_authenticode_w(exe.c_str(), &st, true, &detail)) {
+            throw std::runtime_error(
+                "Authenticode verification failed for " + win::wide_to_utf8(exe) +
+                " (" + detail + "; pass --allow-unsigned-seb to override)");
+        }
+    }
     auto [orig, ver] = win::file_metadata_w(exe.c_str());
     if (ver.empty()) throw std::runtime_error("Could not read version from " + win::wide_to_utf8(exe));
     return ver;
@@ -264,9 +293,32 @@ inline int32_t i32_le(const uint8_t* p) {
     return v;
 }
 
-inline std::string extract_salt_const(const std::wstring& root) {
+inline std::string extract_salt_const(const std::wstring& root, bool verify_signature = true) {
     std::wstring dll_path = find_seb_dll(root);
-    win::MappedFile mf = win::MappedFile::open(dll_path.c_str());
+    // Keep a FILE_SHARE_READ handle open across WinVerifyTrust and PE mapping to eliminate TOCTOU.
+    HANDLE raw_pin = CreateFileW(
+        dll_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw_pin == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("failed to open " + win::wide_to_utf8(dll_path));
+    }
+    nt::NtHandle pin_h(raw_pin);
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(pin_h.get(), &fi) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        throw std::runtime_error("refusing to load reparse point: " + win::wide_to_utf8(dll_path));
+    }
+    if (verify_signature) {
+        LONG st = 0;
+        std::string detail;
+        if (!win::verify_authenticode_handle_w(pin_h.get(), dll_path.c_str(), &st, true, &detail)) {
+            throw std::runtime_error(
+                "Authenticode verification failed for " + win::wide_to_utf8(dll_path) +
+                " (" + detail + "; pass --allow-unsigned-seb to override)");
+        }
+    }
+    uint64_t pin_sz = (static_cast<uint64_t>(fi.nFileSizeHigh) << 32) | fi.nFileSizeLow;
+    win::MappedFile mf = win::MappedFile::open_handle(std::move(pin_h), pin_sz);
     const uint8_t* pe = mf.view;
     size_t pe_sz = static_cast<size_t>(mf.size);
 
@@ -274,7 +326,7 @@ inline std::string extract_salt_const(const std::wstring& root) {
         throw std::runtime_error("invalid MZ header");
     }
     size_t e_lfanew = u32_le(pe + 0x3C);
-    if (e_lfanew + 24 > pe_sz || std::memcmp(pe + e_lfanew, "PE\0\0", 4) != 0) {
+    if (e_lfanew > pe_sz || pe_sz - e_lfanew < 24 || std::memcmp(pe + e_lfanew, "PE\0\0", 4) != 0) {
         throw std::runtime_error("invalid PE signature");
     }
     uint16_t num_sec = u16_le(pe + e_lfanew + 6);
@@ -288,8 +340,8 @@ inline std::string extract_salt_const(const std::wstring& root) {
     std::vector<Sec> sections;
     sections.reserve(num_sec);
     for (uint16_t i = 0; i < num_sec; ++i) {
-        size_t off = sec_start + i * 40;
-        if (off + 40 > pe_sz) throw std::runtime_error("truncated section table");
+        size_t off = sec_start + static_cast<size_t>(i) * 40;
+        if (off > pe_sz || pe_sz - off < 40) throw std::runtime_error("truncated section table");
         Sec s;
         std::memcpy(s.name, pe + off, 8);
         s.vsize = u32_le(pe + off + 8);
@@ -318,7 +370,7 @@ inline std::string extract_salt_const(const std::wstring& root) {
         }
     }
     if (!text_sec) throw std::runtime_error(".text section not found in " + win::wide_to_utf8(dll_path));
-    if (static_cast<size_t>(text_sec->raw_ptr) + text_sec->raw_sz > pe_sz) {
+    if (text_sec->raw_ptr > pe_sz || text_sec->raw_sz > pe_sz - text_sec->raw_ptr) {
         throw std::runtime_error("truncated .text section");
     }
 
@@ -417,8 +469,10 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
         uint64_t size = 0;
     };
     struct FileMeta {
-        std::string cert;
-        std::string content_hash;
+        char cert[40]{};
+        char content_hash[64]{};
+        uint8_t cert_len = 0;
+        bool has_hash = false;
         std::wstring original;
         std::string version;
         uint64_t size = 0;
@@ -461,6 +515,8 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
 
         std::vector<std::pair<std::wstring, std::wstring>> subdirs;
         std::vector<FileItem> files;
+        subdirs.reserve(8);
+        files.reserve(32);
         do {
             std::wstring_view name(ffd.cFileName);
             if (name == L"." || name == L".." || (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -496,10 +552,12 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
         return file_items[a].size > file_items[b].size;
     });
 
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    DWORD cpus = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 4;
-    size_t workers = (std::min<size_t>)(8, cpus + 2);
+    static const DWORD cpus = [] {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        return si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 4u;
+    }();
+    size_t workers = (std::min<size_t>)(16, static_cast<size_t>(cpus) + 2);
     if (workers > file_items.size() && !file_items.empty()) workers = file_items.size();
     if (file_items.empty()) workers = 1;
 
@@ -527,7 +585,7 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
                 FileMeta m;
                 m.size = item.size;
                 bool is_pe = false;
-                m.content_hash = win::sha256_file_hex_w(item.path.c_str(), item.size, &is_pe);
+                m.has_hash = win::sha256_file_hex_buf_w(item.path.c_str(), m.content_hash, item.size, &is_pe);
                 if (is_pe) {
                     // Non-PE files cannot carry a version resource, so the
                     // original filename/version are always empty for them.
@@ -535,9 +593,8 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
                     m.original = std::move(orig);
                     m.version = std::move(ver);
                 }
-                std::wstring_view ext = extension_w(item.name);
-                if (iequals_w(ext, L".dll") || iequals_w(ext, L".exe")) {
-                    m.cert = win::signer_thumbprint_w(item.path.c_str());
+                if (is_dll_or_exe_w(item.name)) {
+                    m.cert_len = static_cast<uint8_t>(win::signer_thumbprint_buf_w(item.path.c_str(), m.cert));
                 }
                 (*c->results)[idx] = std::move(m);
             }
@@ -586,15 +643,25 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
     // sha256_file_hex_w returns an empty string on I/O failure. Fail loudly
     // instead of silently deriving a browser key from a partial fingerprint.
     for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i].content_hash.empty()) {
+        if (!results[i].has_hash) {
             throw std::runtime_error("failed to hash " + win::wide_to_utf8(file_items[i].path));
         }
     }
 
+    size_t total_bytes = 0;
+    for (const auto& ev : events) {
+        if (ev.is_dir) {
+            total_bytes += ev.dir_name.size();
+        } else {
+            const auto& item = file_items[ev.file_idx];
+            const auto& m = results[ev.file_idx];
+            total_bytes += m.cert_len + 64 + item.name.size() + m.original.size() + 20 + m.version.size();
+        }
+    }
     std::vector<uint8_t> parts;
-    parts.reserve(file_items.size() * 128);
+    parts.reserve(total_bytes);
     std::wstring combined;
-    combined.reserve(256);
+    combined.reserve(512);
 
     for (const auto& ev : events) {
         if (ev.is_dir) {
@@ -603,8 +670,8 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
             const auto& item = file_items[ev.file_idx];
             const auto& m = results[ev.file_idx];
             combined.clear();
-            append_ascii_to_wide(combined, m.cert);
-            append_ascii_to_wide(combined, m.content_hash);
+            append_ascii_to_wide(combined, std::string_view(m.cert, m.cert_len));
+            append_ascii_to_wide(combined, std::string_view(m.content_hash, 64));
             combined.append(item.name);
             combined.append(m.original);
             char sz_buf[32];
@@ -617,16 +684,17 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
     return parts;
 }
 
-[[nodiscard]] inline std::vector<uint8_t> rncryptor_decrypt(
+// Decrypts empty-password RNCryptor v2/v3 containers (pwcc/pswd) using
+// guard-page-isolated, WER-excluded key buffers.
+[[nodiscard]] inline std::vector<uint8_t> rncryptor_decrypt_empty(
     const uint8_t* data,
-    size_t len,
-    std::string_view password
+    size_t len
 ) {
-    if (!data || len < 34 + 16 + 32) throw std::runtime_error("rncryptor payload too short");
+    if (!data || len < 34 + 16 + 32) throw std::runtime_error("rncryptor data too short");
     if ((data[0] != 2 && data[0] != 3) || data[1] != 1) {
         throw std::runtime_error("unsupported rncryptor version or options");
     }
-    size_t ct_len = len - 34 - 32;
+    const size_t ct_len = len - 34 - 32;
     if ((ct_len % 16) != 0) {
         throw std::runtime_error("rncryptor ciphertext not block-aligned");
     }
@@ -636,20 +704,22 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
     const uint8_t* ciphertext = data + 34;
     const uint8_t* mac = data + len - 32;
 
-    win::LockedBuffer hmac_key(32);
+    win::GuardedSecretBuffer hmac_key(32);
     {
-        auto raw_hmac = win::pbkdf2_hmac_sha1_32(password, hmac_salt, 8, 10000);
+        auto raw_hmac = win::pbkdf2_hmac_sha1_32({}, hmac_salt, 8, 10000);
         win::SecureZeroGuard g(raw_hmac.data(), raw_hmac.size());
         std::memcpy(hmac_key.data(), raw_hmac.data(), 32);
     }
     auto expected_mac = win::hmac_sha256_raw(hmac_key.data(), hmac_key.size(), data, len - 32);
-    uint8_t diff = 0;
-    for (size_t i = 0; i < 32; ++i) diff |= expected_mac[i] ^ mac[i];
-    if (diff != 0) throw std::runtime_error("rncryptor HMAC verification failed (wrong password?)");
+    if (!win::const_time_eq(
+            std::string_view(reinterpret_cast<const char*>(expected_mac.data()), 32),
+            std::string_view(reinterpret_cast<const char*>(mac), 32))) {
+        throw std::runtime_error("rncryptor HMAC verification failed (non-empty password required?)");
+    }
 
-    win::LockedBuffer enc_key(32);
+    win::GuardedSecretBuffer enc_key(32);
     {
-        auto raw_enc = win::pbkdf2_hmac_sha1_32(password, enc_salt, 8, 10000);
+        auto raw_enc = win::pbkdf2_hmac_sha1_32({}, enc_salt, 8, 10000);
         win::SecureZeroGuard g(raw_enc.data(), raw_enc.size());
         std::memcpy(enc_key.data(), raw_enc.data(), 32);
     }
@@ -679,8 +749,7 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
 }
 
 [[nodiscard]] inline std::pair<std::vector<uint8_t>, std::string> unpack_container(
-    std::vector<uint8_t> current,
-    std::string_view password
+    std::vector<uint8_t> current
 ) {
     std::string mode = "xml";
     bool committed = false;
@@ -692,48 +761,45 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
         }
     } throw_guard{current, committed};
 
+    size_t offset = 0;
     for (int iter = 0; iter < 8; ++iter) {
-        if (current.empty()) break;
+        if (offset >= current.size()) break;
+        const size_t avail = current.size() - offset;
+        const uint8_t* data_ptr = current.data() + offset;
         size_t start = 0;
-        while (start < current.size() && std::isspace(static_cast<unsigned char>(current[start]))) start++;
-        if (current.size() - start >= 3 && current[start] == 0xEF && current[start + 1] == 0xBB && current[start + 2] == 0xBF) {
+        while (start < avail && std::isspace(static_cast<unsigned char>(data_ptr[start]))) start++;
+        if (avail - start >= 3 && data_ptr[start] == 0xEF && data_ptr[start + 1] == 0xBB && data_ptr[start + 2] == 0xBF) {
             start += 3;
-            while (start < current.size() && std::isspace(static_cast<unsigned char>(current[start]))) start++;
+            while (start < avail && std::isspace(static_cast<unsigned char>(data_ptr[start]))) start++;
         }
-        std::string_view rem(reinterpret_cast<const char*>(current.data() + start), current.size() - start);
+        std::string_view rem(reinterpret_cast<const char*>(data_ptr + start), avail - start);
         if (rem.starts_with("<?xml") || rem.starts_with("<!DOCTYPE") || rem.starts_with("<plist")) {
-            if (start > 0) current.erase(current.begin(), current.begin() + static_cast<ptrdiff_t>(start));
+            if (offset + start > 0) {
+                current.erase(current.begin(), current.begin() + static_cast<ptrdiff_t>(offset + start));
+            }
             committed = true;
             return {std::move(current), mode};
         }
-        if (current.size() >= 2 && current[0] == 0x1f && current[1] == 0x8b) {
-            std::vector<uint8_t> next = inflate::gzip_decompress(current);
+        if (avail >= 2 && data_ptr[0] == 0x1f && data_ptr[1] == 0x8b) {
+            std::vector<uint8_t> next = inflate::gzip_decompress(data_ptr, avail);
             win::wipe_vector(current);
             current = std::move(next);
+            offset = 0;
             continue;
         }
-        if (current.size() >= 4) {
-            std::string_view hdr(reinterpret_cast<const char*>(current.data()), 4);
+        if (avail >= 4) {
+            std::string_view hdr(reinterpret_cast<const char*>(data_ptr), 4);
             if (hdr == "pwcc" || hdr == "pswd") {
                 mode = std::string(hdr);
-                std::string effective_buf;
-                win::SecureStringGuard eff_guard(effective_buf);
-                std::string_view effective = password;
-                if (hdr == "pwcc" && !password.empty()) {
-                    effective_buf = win::sha256_hex(password);
-                    for (char& c : effective_buf) {
-                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                    }
-                    effective = effective_buf;
-                }
-                std::vector<uint8_t> next = rncryptor_decrypt(current.data() + 4, current.size() - 4, effective);
+                std::vector<uint8_t> next = rncryptor_decrypt_empty(data_ptr + 4, avail - 4);
                 win::wipe_vector(current);
                 current = std::move(next);
+                offset = 0;
                 continue;
             }
             if (hdr == "plnd") {
                 mode = "plnd";
-                current.erase(current.begin(), current.begin() + 4);
+                offset += 4;
                 continue;
             }
         }
@@ -772,6 +838,9 @@ inline void append_ascii_to_wide(std::wstring& dst, std::string_view ascii) {
 namespace detail {
 inline NTSTATUS hash_chunked(BCRYPT_HASH_HANDLE hHash, const void* ptr, size_t len) noexcept {
     if (len == 0) return 0;
+    if (len <= 0x40000000ULL) {
+        return BCryptHashData(hHash, const_cast<PUCHAR>(static_cast<const uint8_t*>(ptr)), static_cast<ULONG>(len), 0);
+    }
     const uint8_t* p = static_cast<const uint8_t*>(ptr);
     size_t off = 0;
     while (off < len) {
@@ -801,7 +870,7 @@ inline NTSTATUS hash_chunked(BCRYPT_HASH_HANDLE hHash, const void* ptr, size_t l
     return win::hex_lower(out.data(), 32);
 }
 
-[[nodiscard]] inline std::string request_hash(std::string_view url, std::string_view key_hex) {
+inline void request_hash_into(std::string_view url, std::string_view key_hex, char out_hex[64]) {
     size_t hash_pos = url.find('#');
     std::string_view clean = (hash_pos == std::string_view::npos) ? url : url.substr(0, hash_pos);
     BCRYPT_HASH_HANDLE hHash = win::detail::thread_sha256_handle();
@@ -810,7 +879,13 @@ inline NTSTATUS hash_chunked(BCRYPT_HASH_HANDLE hHash, const void* ptr, size_t l
     std::array<uint8_t, 32> out{};
     NTSTATUS fst = BCryptFinishHash(hHash, out.data(), 32, 0);
     if (st != 0 || fst != 0) throw std::runtime_error("BCryptHash SHA256 failed");
-    return win::hex_lower(out.data(), 32);
+    win::hex_lower_into(out.data(), 32, out_hex);
+}
+
+[[nodiscard]] inline std::string request_hash(std::string_view url, std::string_view key_hex) {
+    char hex_buf[64];
+    request_hash_into(url, key_hex, hex_buf);
+    return std::string(hex_buf, 64);
 }
 
 } // namespace seb

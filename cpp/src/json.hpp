@@ -2,10 +2,12 @@
 
 #include "num_parse.hpp"
 
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -91,37 +93,85 @@ struct JsonVal {
     }
 };
 
+inline constexpr std::array<uint8_t, 256> make_json_ws_lut() {
+    std::array<uint8_t, 256> lut{};
+    lut[static_cast<uint8_t>(' ')] = 1;
+    lut[static_cast<uint8_t>('\t')] = 1;
+    lut[static_cast<uint8_t>('\r')] = 1;
+    lut[static_cast<uint8_t>('\n')] = 1;
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kJsonWsLut = make_json_ws_lut();
+
+inline constexpr std::array<uint8_t, 256> make_json_esc_lut() {
+    std::array<uint8_t, 256> lut{};
+    for (size_t i = 0; i < 0x20; ++i) lut[i] = 1;
+    lut[static_cast<uint8_t>('"')] = 1;
+    lut[static_cast<uint8_t>('\\')] = 1;
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kJsonEscLut = make_json_esc_lut();
+
+// Returns true if any byte in 8-byte word v is < 0x20, '"', or '\\'.
+inline bool swar_has_json_special(uint64_t v) noexcept {
+    constexpr uint64_t kLo = 0x0101010101010101ULL;
+    constexpr uint64_t kHi = 0x8080808080808080ULL;
+    const uint64_t q = v ^ (kLo * 0x22ULL);
+    const uint64_t bs = v ^ (kLo * 0x5CULL);
+    const uint64_t has_q = (q - kLo) & ~q & kHi;
+    const uint64_t has_bs = (bs - kLo) & ~bs & kHi;
+    const uint64_t has_ctl = (v - (kLo * 0x20ULL)) & ~v & kHi;
+    return (has_q | has_bs | has_ctl) != 0;
+}
+
 inline void append_escaped(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (char ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    constexpr char H[] = "0123456789abcdef";
-                    out += "\\u00";
-                    out.push_back(H[(c >> 4) & 0xFu]);
-                    out.push_back(H[c & 0xFu]);
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
+    if (out.capacity() < out.size() + s.size() + 2) {
+        out.reserve((std::max)(out.capacity() * 2, out.size() + s.size() + 16));
     }
+    out.push_back('"');
+    const size_t n = s.size();
+    const char* const data = s.data();
+    size_t run_start = 0;
+    size_t i = 0;
+    while (i < n) {
+        while (i + 8 <= n) {
+            uint64_t w = 0;
+            std::memcpy(&w, data + i, 8);
+            if (swar_has_json_special(w)) break;
+            i += 8;
+        }
+        while (i < n && !kJsonEscLut[static_cast<unsigned char>(data[i])]) ++i;
+        if (i >= n) break;
+        if (i > run_start) out.append(data + run_start, i - run_start);
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        switch (c) {
+            case '"': out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                constexpr char H[] = "0123456789abcdef";
+                char ubuf[6] = {'\\', 'u', '0', '0', H[(c >> 4) & 0xFu], H[c & 0xFu]};
+                out.append(ubuf, 6);
+                break;
+            }
+        }
+        ++i;
+        run_start = i;
+    }
+    if (run_start < n) out.append(data + run_start, n - run_start);
     out.push_back('"');
 }
 
 inline void stringify_into(const JsonVal& v, std::string& out) {
     if (std::holds_alternative<std::nullptr_t>(v.data)) {
-        out += "null";
+        out.append("null", 4);
     } else if (auto* b = std::get_if<bool>(&v.data)) {
-        out += (*b ? "true" : "false");
+        if (*b) out.append("true", 4);
+        else out.append("false", 5);
     } else if (auto* i = std::get_if<int64_t>(&v.data)) {
         char buf[32];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *i);
@@ -132,14 +182,14 @@ inline void stringify_into(const JsonVal& v, std::string& out) {
         out.append(buf, static_cast<size_t>(ptr - buf));
     } else if (auto* n = std::get_if<double>(&v.data)) {
         if (!std::isfinite(*n)) {
-            out += "null";
+            out.append("null", 4);
         } else {
             char buf[64];
             auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *n);
             if (ec == std::errc{}) {
                 out.append(buf, static_cast<size_t>(ptr - buf));
             } else {
-                out += "null";
+                out.append("null", 4);
             }
         }
     } else if (auto* s = std::get_if<std::string>(&v.data)) {
@@ -161,15 +211,20 @@ inline void stringify_into(const JsonVal& v, std::string& out) {
         }
         out.push_back('}');
     } else {
-        out += "null";
+        out.append("null", 4);
     }
 }
 
-[[nodiscard]] inline std::string stringify(const JsonVal& v) {
+[[nodiscard]] inline std::string stringify(const JsonVal& v, size_t reserve_hint = 512) {
     std::string out;
-    out.reserve(512);
+    out.reserve(reserve_hint);
     stringify_into(v, out);
     return out;
+}
+
+inline void stringify_reuse(const JsonVal& v, std::string& out) {
+    out.clear();
+    stringify_into(v, out);
 }
 
 struct Parser {
@@ -178,8 +233,11 @@ struct Parser {
     size_t pos = 0;
     size_t depth = 0;
 
-    inline void ws() {
-        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
+    inline void ws() noexcept {
+        const char* p = s.data() + pos;
+        const char* const end = s.data() + s.size();
+        while (p < end && kJsonWsLut[static_cast<unsigned char>(*p)]) ++p;
+        pos = static_cast<size_t>(p - s.data());
     }
     inline char peek() {
         ws();
@@ -211,19 +269,41 @@ struct Parser {
 
     std::string parse_str() {
         if (next() != '"') throw std::runtime_error("expected '\"'");
+        const char* const base = s.data();
+        const size_t total = s.size();
+        const size_t first_start = pos;
+        size_t p = pos;
         std::string out;
+        bool has_buf = false;
         while (true) {
-            size_t start = pos;
-            while (pos < s.size() && s[pos] != '"' && s[pos] != '\\') {
-                if (static_cast<unsigned char>(s[pos]) < 0x20) {
-                    throw std::runtime_error("unescaped control char in json string");
-                }
-                pos++;
+            const size_t start = p;
+            while (p + 8 <= total) {
+                uint64_t w = 0;
+                std::memcpy(&w, base + p, 8);
+                if (swar_has_json_special(w)) break;
+                p += 8;
             }
-            if (pos > start) out.append(s.data() + start, pos - start);
-            char c = next();
-            if (c == '"') break;
-            char e = next();
+            while (p < total && !kJsonEscLut[static_cast<unsigned char>(base[p])]) {
+                ++p;
+            }
+            if (p >= total) throw std::runtime_error("unexpected EOF in json");
+            const char c = base[p++];
+            if (static_cast<unsigned char>(c) < 0x20) {
+                throw std::runtime_error("unescaped control char in json string");
+            }
+            if (c == '"') {
+                pos = p;
+                if (!has_buf) return std::string(base + first_start, p - 1 - first_start);
+                if (p - 1 > start) out.append(base + start, p - 1 - start);
+                break;
+            }
+            if (!has_buf) {
+                has_buf = true;
+                out.reserve((p - 1 - start) + 32);
+            }
+            if (p - 1 > start) out.append(base + start, p - 1 - start);
+            if (p >= total) throw std::runtime_error("unexpected EOF in json");
+            const char e = base[p++];
             switch (e) {
                 case '"': out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
@@ -234,23 +314,23 @@ struct Parser {
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    if (pos + 4 > s.size()) throw std::runtime_error("bad \\u escape");
+                    if (p + 4 > total) throw std::runtime_error("bad \\u escape");
                     uint32_t code = 0;
-                    auto [p1, ec1] = std::from_chars(s.data() + pos, s.data() + pos + 4, code, 16);
-                    if (ec1 != std::errc{} || p1 != s.data() + pos + 4) {
+                    auto [p1, ec1] = std::from_chars(base + p, base + p + 4, code, 16);
+                    if (ec1 != std::errc{} || p1 != base + p + 4) {
                         throw std::runtime_error("invalid \\u hex escape");
                     }
-                    pos += 4;
+                    p += 4;
                     if (code >= 0xD800 && code <= 0xDBFF) {
-                        if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u') {
+                        if (p + 6 > total || base[p] != '\\' || base[p + 1] != 'u') {
                             throw std::runtime_error("unpaired high surrogate in json");
                         }
                         uint32_t code2 = 0;
-                        auto [p2, ec2] = std::from_chars(s.data() + pos + 2, s.data() + pos + 6, code2, 16);
-                        if (ec2 != std::errc{} || p2 != s.data() + pos + 6 || code2 < 0xDC00 || code2 > 0xDFFF) {
+                        auto [p2, ec2] = std::from_chars(base + p + 2, base + p + 6, code2, 16);
+                        if (ec2 != std::errc{} || p2 != base + p + 6 || code2 < 0xDC00 || code2 > 0xDFFF) {
                             throw std::runtime_error("invalid low surrogate in json");
                         }
-                        pos += 6;
+                        p += 6;
                         code = 0x10000 + (((code - 0xD800) << 10) | (code2 - 0xDC00));
                     } else if (code >= 0xDC00 && code <= 0xDFFF) {
                         throw std::runtime_error("unpaired low surrogate in json");
@@ -288,6 +368,7 @@ struct Parser {
             struct DepthPop { size_t& d; ~DepthPop() { --d; } } pop{depth};
             JsonArr arr;
             if (peek() == ']') { pos++; return JsonVal(std::move(arr)); }
+            arr.reserve(8);
             while (true) {
                 arr.push_back(parse_val());
                 char sep = peek();
@@ -303,6 +384,7 @@ struct Parser {
             struct DepthPop { size_t& d; ~DepthPop() { --d; } } pop{depth};
             JsonObj obj;
             if (peek() == '}') { pos++; return JsonVal(std::move(obj)); }
+            obj.reserve(8);
             while (true) {
                 ws();
                 std::string key = parse_str();

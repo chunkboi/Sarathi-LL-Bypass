@@ -39,6 +39,7 @@ rust/target/
 # Local SEB runtime artifacts
 .seb_chrome_profile/
 .seb_tree_cache.json
+.seb_tree_cache.json.blob
 *.seb
 
 # Logs

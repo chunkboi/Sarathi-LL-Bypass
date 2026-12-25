@@ -4,6 +4,7 @@
 #include "win_crypto.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -38,20 +40,44 @@ struct PlistValue {
     std::variant<PlistDict, PlistArray, PlistStr, int64_t, double, bool, PlistData, PlistDate> data;
 };
 
-[[nodiscard]] inline bool iequals(std::string_view a, std::string_view b) {
+inline constexpr std::array<uint8_t, 256> make_lower_ascii_lut() {
+    std::array<uint8_t, 256> lut{};
+    for (size_t i = 0; i < 256; ++i) {
+        lut[i] = (i >= 'A' && i <= 'Z') ? static_cast<uint8_t>(i - 'A' + 'a') : static_cast<uint8_t>(i);
+    }
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kLowerAsciiLut = make_lower_ascii_lut();
+
+inline constexpr std::array<uint8_t, 256> make_xml_ws_lut() {
+    std::array<uint8_t, 256> lut{};
+    lut[static_cast<uint8_t>(' ')] = 1;
+    lut[static_cast<uint8_t>('\t')] = 1;
+    lut[static_cast<uint8_t>('\r')] = 1;
+    lut[static_cast<uint8_t>('\n')] = 1;
+    lut[static_cast<uint8_t>('\f')] = 1;
+    lut[static_cast<uint8_t>('\v')] = 1;
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kXmlWsLut = make_xml_ws_lut();
+
+[[nodiscard]] inline bool iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+        if (kLowerAsciiLut[static_cast<unsigned char>(a[i])] !=
+            kLowerAsciiLut[static_cast<unsigned char>(b[i])]) {
             return false;
         }
     }
     return true;
 }
 
-[[nodiscard]] inline std::string unescape_xml(std::string_view s) {
-    if (s.find('&') == std::string_view::npos) return std::string(s);
-    std::string out;
-    out.reserve(s.size());
+inline void unescape_xml_into(std::string_view s, std::string& out) {
+    if (s.find('&') == std::string_view::npos) {
+        out.append(s);
+        return;
+    }
+    out.reserve(out.size() + s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '&') {
             size_t semi = s.find(';', i);
@@ -104,6 +130,13 @@ struct PlistValue {
         }
         out.push_back(s[i]);
     }
+}
+
+[[nodiscard]] inline std::string unescape_xml(std::string_view s) {
+    if (s.find('&') == std::string_view::npos) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    unescape_xml_into(s, out);
     return out;
 }
 
@@ -113,8 +146,11 @@ struct XmlParser {
     size_t pos = 0;
     size_t depth = 0;
 
-    inline void skip_ws() {
-        while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) pos++;
+    inline void skip_ws() noexcept {
+        const char* p = src.data() + pos;
+        const char* const end = src.data() + src.size();
+        while (p < end && kXmlWsLut[static_cast<unsigned char>(*p)]) ++p;
+        pos = static_cast<size_t>(p - src.data());
     }
 
     inline bool starts_with(std::string_view pat) const {
@@ -213,8 +249,17 @@ struct XmlParser {
             size_t lt = src.find('<', pos);
             if (lt == std::string_view::npos) throw std::runtime_error("expected closing tag");
             if (lt > pos) {
-                out.append(unescape_xml(src.substr(pos, lt - pos)));
+                std::string_view chunk = src.substr(pos, lt - pos);
+                unescape_xml_into(chunk, out);
                 has_any = true;
+            }
+            if (lt + 1 < src.size() && src[lt + 1] == '/') {
+                pos = lt;
+                Tag t = read_tag();
+                if (!t.is_close || t.name != expected) {
+                    throw std::runtime_error("expected </" + std::string(expected) + ">");
+                }
+                break;
             }
             std::string_view rem = src.substr(lt);
             if (rem.starts_with("<!--")) {
@@ -305,14 +350,15 @@ struct XmlParser {
             depth++;
             struct DepthPop { size_t& d; ~DepthPop() { --d; } } pop{depth};
             PlistDict entries;
+            entries.reserve(16);
+            std::unordered_map<std::string, size_t> index_map;
             while (true) {
-                skip_prolog();
-                if (starts_with("</dict>")) {
-                    read_tag();
-                    break;
-                }
                 Tag kt = read_tag();
-                if (kt.is_close || kt.name != "key") throw std::runtime_error("expected <key>");
+                if (kt.is_close) {
+                    if (kt.name == "dict") break;
+                    throw std::runtime_error("unexpected closing tag </" + std::string(kt.name) + ">");
+                }
+                if (kt.name != "key") throw std::runtime_error("expected <key>");
                 std::string key;
                 if (!kt.self_close) {
                     if (auto txt = read_text_until_close("key")) {
@@ -320,16 +366,33 @@ struct XmlParser {
                     }
                 }
                 PlistValue val = parse_value();
-                bool replaced = false;
-                for (auto& kv : entries) {
-                    if (kv.first == key) {
-                        kv.second = std::move(val);
-                        replaced = true;
-                        break;
+                if (entries.size() >= 32 && index_map.empty()) {
+                    index_map.reserve(entries.size() * 2);
+                    for (size_t i = 0; i < entries.size(); ++i) {
+                        index_map.emplace(entries[i].first, i);
                     }
                 }
-                if (!replaced) {
-                    entries.emplace_back(std::move(key), std::move(val));
+                if (!index_map.empty()) {
+                    auto it = index_map.find(key);
+                    if (it != index_map.end()) {
+                        entries[it->second].second = std::move(val);
+                    } else {
+                        const size_t idx = entries.size();
+                        entries.emplace_back(key, std::move(val));
+                        index_map.emplace(std::move(key), idx);
+                    }
+                } else {
+                    bool replaced = false;
+                    for (auto& kv : entries) {
+                        if (kv.first == key) {
+                            kv.second = std::move(val);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        entries.emplace_back(std::move(key), std::move(val));
+                    }
                 }
             }
             return PlistValue{std::move(entries)};
@@ -339,11 +402,13 @@ struct XmlParser {
             depth++;
             struct DepthPop { size_t& d; ~DepthPop() { --d; } } pop{depth};
             PlistArray items;
+            items.reserve(8);
             while (true) {
                 skip_prolog();
-                if (starts_with("</array>")) {
-                    read_tag();
-                    break;
+                if (starts_with("</")) {
+                    Tag ct = read_tag();
+                    if (ct.name == "array") break;
+                    throw std::runtime_error("unexpected closing tag </" + std::string(ct.name) + ">");
                 }
                 items.push_back(parse_value());
             }
@@ -376,6 +441,7 @@ inline void append_dotnet_double(double v, std::string& out) {
     if (v == 0.0) { out += (std::signbit(v) ? "-0" : "0"); return; }
     char buf[64];
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec != std::errc{}) throw std::runtime_error("failed to format plist double");
     std::string_view s(buf, static_cast<size_t>(ptr - buf));
     if (s.size() >= 2 && s.substr(s.size() - 2) == ".0") {
         s.remove_suffix(2);
@@ -385,38 +451,85 @@ inline void append_dotnet_double(double v, std::string& out) {
         out.append(s.substr(0, ep));
         int exp = 0;
         std::from_chars(s.data() + ep + 1, s.data() + s.size(), exp);
-        char ebuf[16];
-        int n = std::snprintf(ebuf, sizeof(ebuf), "E%c%02d", exp < 0 ? '-' : '+', std::abs(exp));
-        if (n > 0) out.append(ebuf, static_cast<size_t>(n));
+        out.push_back('E');
+        out.push_back(exp < 0 ? '-' : '+');
+        const unsigned aexp = static_cast<unsigned>(exp < 0 ? -exp : exp);
+        if (aexp < 10) {
+            out.push_back('0');
+            out.push_back(static_cast<char>('0' + aexp));
+        } else {
+            char ebuf[16];
+            auto [ep2, eec] = std::to_chars(ebuf, ebuf + sizeof(ebuf), aexp);
+            if (eec == std::errc{}) out.append(ebuf, static_cast<size_t>(ep2 - ebuf));
+        }
     } else {
         out.append(s);
     }
 }
 
+inline void serialize_value(const PlistValue& v, std::string& out);
+
+inline void serialize_dict(const PlistDict& d, std::string& out, std::optional<int64_t> purpose_override = std::nullopt) {
+    static constexpr std::string_view kPurposeKey = "sebConfigPurpose";
+    struct Entry {
+        std::string_view key;
+        std::wstring wkey;
+        const PlistValue* val;
+        bool is_purpose_override;
+    };
+    std::vector<Entry> sorted;
+    sorted.reserve(d.size() + (purpose_override.has_value() ? 1u : 0u));
+    bool found_purpose = false;
+    for (const auto& kv : d) {
+        if (iequals(kv.first, "originatorversion")) continue;
+        if (purpose_override.has_value() && kv.first == kPurposeKey) {
+            sorted.push_back({kv.first, win::utf8_to_wide(kv.first), nullptr, true});
+            found_purpose = true;
+        } else {
+            const auto* sub_d = std::get_if<PlistDict>(&kv.second.data);
+            if (sub_d && sub_d->empty()) continue;
+            sorted.push_back({kv.first, win::utf8_to_wide(kv.first), &kv.second, false});
+        }
+    }
+    if (purpose_override.has_value() && !found_purpose) {
+        sorted.push_back({kPurposeKey, win::utf8_to_wide(kPurposeKey), nullptr, true});
+    }
+    // Pre-converted UTF-16 keys avoid repeated MultiByteToWideChar inside O(N log N) sort.
+    std::sort(sorted.begin(), sorted.end(), [](const Entry& a, const Entry& b) {
+        if (a.key == b.key) return false;
+        const int res = CompareStringEx(
+            L"", 0,
+            a.wkey.data(), static_cast<int>(a.wkey.size()),
+            b.wkey.data(), static_cast<int>(b.wkey.size()),
+            nullptr, nullptr, 0);
+        if (res != 0) return (res - 2) < 0;
+        return win::compare_invariant(a.key, b.key) < 0;
+    });
+    if (out.capacity() < out.size() + sorted.size() * 32) {
+        out.reserve(out.size() + sorted.size() * 32);
+    }
+    out.push_back('{');
+    bool first = true;
+    for (const auto& entry : sorted) {
+        if (!first) out.push_back(',');
+        first = false;
+        out.push_back('"');
+        out.append(entry.key);
+        out += "\":";
+        if (entry.is_purpose_override) {
+            char buf[32];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *purpose_override);
+            out.append(buf, static_cast<size_t>(ptr - buf));
+        } else {
+            serialize_value(*entry.val, out);
+        }
+    }
+    out.push_back('}');
+}
+
 inline void serialize_value(const PlistValue& v, std::string& out) {
     if (auto* d = std::get_if<PlistDict>(&v.data)) {
-        std::vector<const std::pair<std::string, PlistValue>*> sorted;
-        sorted.reserve(d->size());
-        for (const auto& kv : *d) sorted.push_back(&kv);
-        std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) {
-            return win::compare_invariant(a->first, b->first) < 0;
-        });
-        out.push_back('{');
-        bool first = true;
-        for (size_t i = 0; i < sorted.size(); ++i) {
-            const auto& [k, val] = *sorted[i];
-            const auto* sub_d = std::get_if<PlistDict>(&val.data);
-            if (iequals(k, "originatorversion") || (sub_d && sub_d->empty())) {
-                continue;
-            }
-            if (!first) out.push_back(',');
-            first = false;
-            out.push_back('"');
-            out += k;
-            out += "\":";
-            serialize_value(val, out);
-        }
-        out.push_back('}');
+        serialize_dict(*d, out);
     } else if (auto* a = std::get_if<PlistArray>(&v.data)) {
         out.push_back('[');
         for (size_t i = 0; i < a->size(); ++i) {
@@ -452,24 +565,13 @@ inline void serialize_value(const PlistValue& v, std::string& out) {
 }
 
 [[nodiscard]] inline std::string exam_configuration_key(const PlistDict& settings, std::string_view purpose) {
-    PlistDict effective = settings;
+    std::optional<int64_t> purpose_override;
     if (purpose != "as-is") {
-        int64_t pval = (purpose == "starting-exam") ? 0 : 1;
-        bool found = false;
-        for (auto& [k, v] : effective) {
-            if (k == "sebConfigPurpose") {
-                v = PlistValue{pval};
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            effective.emplace_back("sebConfigPurpose", PlistValue{pval});
-        }
+        purpose_override = (purpose == "starting-exam") ? 0 : 1;
     }
     std::string serialized;
-    serialized.reserve(4096);
-    serialize_value(PlistValue{std::move(effective)}, serialized);
+    serialized.reserve(8192);
+    serialize_dict(settings, serialized, purpose_override);
     return win::sha256_hex(serialized);
 }
 

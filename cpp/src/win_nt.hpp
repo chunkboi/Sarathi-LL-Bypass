@@ -150,13 +150,15 @@ inline bool nt_stat_w(const wchar_t* dos_path, uint64_t& mtime_ns, uint64_t& siz
     std::wstring tmp_path(path);
     tmp_path.append(L".tmp.");
     tmp_path.append(std::to_wstring(GetCurrentProcessId()));
+    tmp_path.append(L".");
+    tmp_path.append(std::to_wstring(GetTickCount64()));
 
     HANDLE h = CreateFileW(
         tmp_path.c_str(),
         GENERIC_WRITE | DELETE,
         0,
         nullptr,
-        CREATE_ALWAYS,
+        CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -174,8 +176,11 @@ inline bool nt_stat_w(const wchar_t* dos_path, uint64_t& mtime_ns, uint64_t& siz
             }
             off += written;
         }
+        FlushFileBuffers(fh.get());
     }
-    if (!MoveFileExW(tmp_path.c_str(), path, MOVEFILE_REPLACE_EXISTING)) {
+    const DWORD post_attrs = GetFileAttributesW(path);
+    if ((post_attrs != INVALID_FILE_ATTRIBUTES && (post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) ||
+        !MoveFileExW(tmp_path.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp_path.c_str());
         return false;
     }
@@ -268,16 +273,22 @@ inline void nt_sleep_ms(DWORD ms) noexcept {
 ) {
     // RRF_RT_REG_SZ automatically expands REG_EXPAND_SZ unless RRF_NOEXPAND is set
     // (passing RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND fails with ERROR_INVALID_PARAMETER).
-    DWORD bytes = 512;
-    std::vector<wchar_t> buf(bytes / sizeof(wchar_t));
+    wchar_t stack_buf[256];
+    DWORD bytes = sizeof(stack_buf);
     const wchar_t* val = (value_name && value_name[0] != L'\0') ? value_name : nullptr;
-    LSTATUS st = RegGetValueW(root, subkey, val, RRF_RT_REG_SZ, nullptr, buf.data(), &bytes);
-    if (st == ERROR_MORE_DATA) {
-        if (bytes == 0 || bytes > 1024UL * 1024UL) return false;
-        buf.resize((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t) + 1);
-        bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
-        st = RegGetValueW(root, subkey, val, RRF_RT_REG_SZ, nullptr, buf.data(), &bytes);
+    LSTATUS st = RegGetValueW(root, subkey, val, RRF_RT_REG_SZ, nullptr, stack_buf, &bytes);
+    if (st == ERROR_SUCCESS && bytes >= sizeof(wchar_t)) {
+        size_t wchars = bytes / sizeof(wchar_t);
+        if (wchars > 0 && stack_buf[wchars - 1] == L'\0') --wchars;
+        out.assign(stack_buf, wchars);
+        size_t nul = out.find(L'\0');
+        if (nul != std::wstring::npos) out.resize(nul);
+        return true;
     }
+    if (st != ERROR_MORE_DATA || bytes == 0 || bytes > 1024UL * 1024UL) return false;
+    std::vector<wchar_t> buf((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t) + 1);
+    bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+    st = RegGetValueW(root, subkey, val, RRF_RT_REG_SZ, nullptr, buf.data(), &bytes);
     if (st != ERROR_SUCCESS || bytes < sizeof(wchar_t)) return false;
     size_t wchars = bytes / sizeof(wchar_t);
     if (wchars > 0 && buf[wchars - 1] == L'\0') --wchars;
@@ -293,6 +304,7 @@ inline void nt_sleep_ms(DWORD ms) noexcept {
     if (RegOpenKeyExW(root, subkey, 0, KEY_ENUMERATE_SUB_KEYS, &kg.h) != ERROR_SUCCESS) {
         return out;
     }
+    out.reserve(64);
     wchar_t name_buf[256];
     for (DWORD idx = 0;; ++idx) {
         DWORD name_len = static_cast<DWORD>(std::size(name_buf));

@@ -6,6 +6,9 @@ param(
     [ValidateSet("23", "26")]
     [string]$Std = "26",
 
+    [ValidateSet("", "Gen", "Use")]
+    [string]$Pgo = "",
+
     [string]$OutDir = "",
 
     [switch]$Clean,
@@ -185,14 +188,14 @@ try {
         }
         "Release" {
             $clArgs.AddRange([string[]]@("/O2", "/Ob3", "/DNDEBUG"))
-            if (-not $Asan) { $clArgs.Add("/GL") }
+            if (-not $Asan) { $clArgs.Add("/GL") } else { $clArgs.AddRange([string[]]@("/Zi", "/Fd$vcPdbPath")) }
         }
         "RelWithDebInfo" {
             $clArgs.AddRange([string[]]@("/O2", "/Ob2", "/Zi", "/Fd$vcPdbPath", "/DNDEBUG"))
         }
         "MinSizeRel" {
             $clArgs.AddRange([string[]]@("/O1", "/Ob2", "/DNDEBUG"))
-            if (-not $Asan) { $clArgs.Add("/GL") }
+            if (-not $Asan) { $clArgs.Add("/GL") } else { $clArgs.AddRange([string[]]@("/Zi", "/Fd$vcPdbPath")) }
         }
     }
 
@@ -227,7 +230,7 @@ try {
         $clArgs.AddRange([string[]]@("/GUARD:CF", "/GUARD:EHCONT", "/CETCOMPAT"))
     }
 
-    if ($Configuration -eq "Debug" -or $Configuration -eq "RelWithDebInfo") {
+    if ($Configuration -eq "Debug" -or $Configuration -eq "RelWithDebInfo" -or $Asan) {
         $pdbOut = Join-Path $OutDir "seb_keys.pdb"
         $clArgs.AddRange([string[]]@("/DEBUG", "/PDB:$pdbOut"))
     }
@@ -237,16 +240,30 @@ try {
         if (-not $Asan) {
             $clArgs.Add("/OPT:ICF")
             if ($Configuration -eq "Release" -or $Configuration -eq "MinSizeRel") {
-                $clArgs.Add("/LTCG")
+                if ($Pgo -eq "Gen") {
+                    $clArgs.Add("/LTCG:PGI")
+                    $clArgs.Add("/PGD:" + (Join-Path $OutDir "seb_keys.pgd"))
+                } elseif ($Pgo -eq "Use") {
+                    $clArgs.Add("/LTCG:PGO")
+                    $clArgs.Add("/PGD:" + (Join-Path $OutDir "seb_keys.pgd"))
+                } else {
+                    $clArgs.Add("/LTCG")
+                }
             }
         }
     }
 
     $clArgs.AddRange([string[]]@(
+        "/DELAYLOAD:crypt32.dll",
+        "/DELAYLOAD:wintrust.dll",
+        "/DELAYLOAD:version.dll",
         "advapi32.lib",
         "bcrypt.lib",
         "crypt32.lib",
+        "delayimp.lib",
+        "iphlpapi.lib",
         "version.lib",
+        "wintrust.lib",
         "ws2_32.lib"
     ))
 
@@ -276,6 +293,10 @@ if ($Test) {
     & $exePath 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
         throw "Smoke test (no args) unexpectedly succeeded with exit code 0"
+    }
+    & $exePath --check-env | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Smoke test '--check-env' failed with exit code $LASTEXITCODE"
     }
     Write-Host "Smoke tests passed."
 }
