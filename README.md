@@ -3,13 +3,12 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)
 ![Standard](https://img.shields.io/badge/C%2B%2B-26%20(MSVC)-blue)
 ![Version](https://img.shields.io/badge/Version-2.1.0-green)
-![Binary](https://img.shields.io/badge/Binary-927%20KB%20Static-informational)
 ![Dependencies](https://img.shields.io/badge/Dependencies-Windows%20OS%20DLLs%20Only-success)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-A standalone, zero-dependency Windows x64 C++26 utility that derives Safe Exam Browser (SEB) `ConfigKey` and `BrowserExamKey` values directly from a local SEB installation and unencrypted/gzipped `.seb` configuration (`xml`, `plnd`, `gzip`), and optionally launches Chromium/Edge behind a raw WinSock2 Chrome DevTools Protocol (CDP) proxy targeting the **Sarathi Parivahan Learner's License (LL) Test**.
+A standalone, zero-dependency Windows x64 C++26 utility that derives Safe Exam Browser (SEB) `ConfigKey` and `BrowserExamKey` values directly from a local SEB installation and `.seb` configuration (`xml`, `plnd`, `gzip`, and empty-password `pwcc`/`pswd`), and optionally launches Chromium/Edge behind a raw WinSock2 Chrome DevTools Protocol (CDP) proxy targeting the **Sarathi Parivahan Learner's License (LL) Test**.
 
-The MSVC Release build compiles into a single static executable (`seb_keys.exe`) linked solely against built-in Windows system libraries (`advapi32.lib`, `bcrypt.lib`, `crypt32.lib`, `version.lib`, `wintrust.lib`, `ws2_32.lib`, plus runtime-resolved `ntdll.dll`). No Python, Node.js, Playwright/Patchright, or external compiler runtime DLLs are required.
+The MSVC Release build compiles into a single static executable (`seb_keys.exe`, under 1 MB) linked solely against built-in Windows system libraries (`advapi32.lib`, `bcrypt.lib`, `crypt32.lib`, `delayimp.lib`, `iphlpapi.lib`, `version.lib`, `wintrust.lib`, `ws2_32.lib`, plus runtime-resolved `ntdll.dll`). No Python, Node.js, Playwright/Patchright, or external runtime DLLs are required.
 
 > **Disclaimer**
 > This repository is provided for security research and educational reverse-engineering only. Do not run it against live production endpoints.
@@ -19,54 +18,62 @@ The MSVC Release build compiles into a single static executable (`seb_keys.exe`)
 ## Features
 
 - **Native SEB Key Derivation**
-  - Parses unencrypted `.seb` containers: raw XML plist, `plnd`, and RFC 1952 `gzip` (up to 8 nested layers, 64 MiB input cap, 128 MiB inflate bomb guard).
-  - Extracts the 40-hex-character integrity salt directly from `seb_x64.dll`'s `.text` section via `NtMapViewOfSection` with overflow-safe PE bounds checking.
+  - Unpacks `.seb` containers up to 8 nested layers: raw XML plist, `plnd`, RFC 1952 `gzip`, and empty-password RNCryptor v2/v3 (`pwcc`/`pswd`) using guard-page-isolated, WER-excluded key buffers (`GuardedSecretBuffer`).
+  - Extracts the 40-hex-character integrity salt directly from `seb_x64.dll`'s `.text` section via a single-open `FILE_SHARE_READ` handle pinned across `WinVerifyTrust` and `NtMappedFile::open_handle`.
   - Computes canonical `.NET`-compatible `ConfigKey` JSON using Windows `CompareStringEx` invariant ordering and SHA-256.
-  - Fingerprints the local SEB installation tree in parallel worker threads (`NtQueryDirectoryFile`, reusable `BCRYPT_HASH_REUSABLE_FLAG` SHA-256 handles, PE version info via `version.dll`, and Authenticode signer SHA-1 thumbprints via `crypt32.dll`).
+  - Fingerprints the local SEB installation tree in parallel worker threads (`NtQueryDirectoryFile`, reusable `BCRYPT_HASH_REUSABLE_FLAG` SHA-256 handles, `NtMappedFile` + `PrefetchVirtualMemory` for large files, PE version info via `version.dll`, and Authenticode thumbprints via `crypt32.dll`).
 
 - **Performance**
-  - Slicing-by-8 CRC-32 with full RFC 1952 `FHCRC`, `CRC-32`, and `ISIZE` validation, plus `dist == 1` `memset` RLE fast paths in `inflate.hpp`.
-  - Strict RFC 4648 `base64_decode()` validation, SWAR 8-byte boundary scanning in `json.hpp`, and escape-free / entity-free fast paths in `json.hpp` and `plist.hpp`.
-  - Zero-copy `ConfigKey` serialization without deep-copying the parsed `PlistDict`, and `unordered_map` duplicate-key checks for large dicts.
-  - Single-call `GetFileAttributesW` cache probe with deferred tree blob decoding and hashing on full cache hits.
-  - Reusable `WsClient::tx_buf`, transparent `std::string_view` `header_cache` lookup, and allocation-free header matching in the CDP hot path.
+  - Split cache: `.seb_tree_cache.json` (~950 bytes) holds validated metadata and the DPAPI seal while raw tree bytes live in `.seb_tree_cache.json.blob` (no base64 bloat; skipped completely on full cache hits).
+  - Slicing-by-8 CRC-32 with full RFC 1952 `FHCRC`, `CRC-32`, and `ISIZE` checks, `dist == 1` `memset` RLE fast paths, and `MAX_DECOMPRESSION_RATIO = 256` bomb guard in `inflate.hpp`.
+  - SWAR 8-byte scanning in `json.hpp`, escape-free / entity-free fast paths in `json.hpp` and `plist.hpp`, and zero-copy `ConfigKey` serialization.
+  - Zero-copy `WSASend` scatter-gather WebSocket framing with in-place masking, lightweight `Fetch.requestPaused` fast-scanning, `append_json_id_fast()`, CSP header caching, transparent `std::string_view` `header_cache` lookup, and local `204` short-circuiting for `favicon.ico`.
+  - TTY-aware ANSI color output (`ansi.hpp`), honoring `NO_COLOR`, `--no-color`, pipes, and machine-readable output formats.
 
-- **OS & Process Hardening**
-  - `SetProcessMitigationPolicy`: ACG (`ProhibitDynamicCode`), strict handle checks, `NoRemoteImages`, `NoLowMandatoryLabelImages`, `PreferSystem32Images`, disabled extension points, `MicrosoftSignedOnly`, strict CFG, non-system font blocking, and redirection trust (enforced unconditionally in Release builds; `--no-mitigations` is compiled only in Debug builds).
-  - PE hardening: `/guard:cf /guard:ehcont /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /Qspectre /GS /sdl /DEPENDENTLOADFLAG:0x800 /Brepro`.
-  - Post-launch lockdown disables child process creation and Win32k syscalls on `seb_keys.exe` (and immediately in non-`--launch` mode).
-  - User-only protected DACLs on threads, profile directories, and atomic cache/output writes (`CREATE_NEW`, `FlushFileBuffers`, `MOVEFILE_WRITE_THROUGH`, reparse-point ancestor checks, and `GetFinalPathNameByHandleW` verification).
-  - Local cache authenticated with owner/DACL verification plus a per-user DPAPI-sealed SHA-256 binding (`dpapi_mac_b64`).
-  - `WinVerifyTrust` Authenticode chain verification on `SafeExamBrowser.exe` and `seb_x64.dll` (override with `--allow-unsigned-seb`).
-  - Probes Windows 11 24H2+ OutsideIn (`TokenIsTamperProtected` / `0x20024`) in `--check-env`; kept off the spawned multi-process Chrome browser because Chromium's sandbox/IPC and `AssignProcessToJobObject` fail under OutsideIn.
-  - Child browser launched `CREATE_SUSPENDED` with `STARTUPINFOEXW` mitigations and bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job object; unsafe `--browser-arg` flags are blocked unless `--allow-unsafe-browser-args` is supplied.
+- **Security & OS Hardening**
+  - First-line `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` plus `/DELAYLOAD` for `crypt32.dll`, `wintrust.dll`, and `version.dll`.
+  - `SetProcessMitigationPolicy`: strict ACG (`AllowRemoteDowngrade = 0`, `AllowThreadOptOut = 0`), strict handles, image-load restrictions, disabled extension points, enforced `MicrosoftSignedOnly` (`AuditMicrosoftSignedOnly = 0`), strict CFG (+ export suppression/XFG fallback), CET shadow stack strict mode (when active), non-system font blocking, redirection trust, side-channel isolation (`RestrictCoreSharing` fallback), and deferred `DisallowWin32kSystemCalls` + `DisallowFsctlSystemCalls`.
+  - PE hardening: `/guard:cf /guard:ehcont /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /CETCOMPAT /Qspectre /GS /sdl /DEPENDENTLOADFLAG:0x800 /Brepro`. Release builds compile out `--no-mitigations`.
+  - Permanent `SE_PRIVILEGE_REMOVED` privilege stripping, protected user-only process (`0x101001`) and thread DACLs, and non-breakaway browser `JobGuard` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_ACTIVE_PROCESS`).
+  - Handle-pinned `WinVerifyTrust` Authenticode checks enforcing **ETH Zürich** (`CN`/`O` + Code Signing EKU + pinned thumbprint annotation) on `SafeExamBrowser.exe`/`seb_x64.dll` and **Google LLC** / **Microsoft Corporation** on auto-detected Chrome/Edge.
+  - TOCTOU/hardlink-safe file I/O (`FILE_FLAG_OPEN_REPARSE_POINT`, `nNumberOfLinks == 1`, owner + non-NULL DACL verification, `GetFinalPathNameByHandleW`), length-prefixed per-user DPAPI cache sealing (`dpapi_mac_b64` with app-specific entropy), and `WerRegisterExcludedMemoryBlock` + `PAGE_NOACCESS` guard pages for the session console token.
+  - `--check-env` reports live signature, Code Integrity/HVCI, UEFI Secure Boot, `OutsideIn` kernel probe, and mitigation enforcement states.
 
 - **Stealth CDP Proxy (`--launch`)**
-  - Discovers the browser WebSocket via `DevToolsActivePort` (`--remote-debugging-port=0` or `--port <n>`) with RFC 6455 `Sec-WebSocket-Accept` validation, RSV/control-frame enforcement, and Close echoing.
-  - Attaches via `Target.setAutoAttach` (supporting tabs/popups) without calling `Runtime.enable`.
-  - Strict TLS verification by default (pass `--insecure` to ignore certificate errors).
-  - Injects `STEALTH_JS` via `Page.addScriptToEvaluateOnNewDocument` and intercepts configured `--route` patterns via `Fetch.enable`: answers CORS `OPTIONS` preflights with allowlisted origins only, injects `X-SafeExamBrowser-ConfigKeyHash` and `X-SafeExamBrowser-RequestHash`, and injects `DEFUSER_JS` after `<head>` (or after `<!doctype ...>` if `<head>` is absent, skipping HTML comments).
-  - Preserves `Content-Security-Policy` headers by merging the injected script's `'sha256-...'` hash into `script-src-elem` / `script-src` / `default-src` instead of stripping CSP outright.
-  - Keeps captured component references and crypto interception private by default (opt in with `--expose-cmp` and `--log-crypto`).
-  - Forwards `console.{log,info,warn,error,debug}` plus bounded/deduplicated uncaught `error` and `unhandledrejection` events to `stderr` via an origin-scoped, 128-bit token-authenticated `/__seb_console` POST (control bytes sanitized, `level` allowlisted, returns `204`, never leaves the machine; disable with `--no-console-forward`).
-  - Bounds queued `pending_bodies` by both entry count (256) and estimated byte size (16 MiB).
+  - Discovers the CDP WebSocket via `DevToolsActivePort` (`FILE_FLAG_OPEN_REPARSE_POINT`, `nNumberOfLinks == 1`, strict `ws_path` check) and verifies listener PID ownership via `GetExtendedTcpTable` (`AF_INET` and `AF_INET6`).
+  - Strict RFC 6455 validation: `Sec-WebSocket-Accept`, exact `Connection: upgrade`, rejects masked server-to-client frames, non-zero RSV bits, fragmented/oversized control frames, and invalid continuations.
+  - Attaches via `Target.setAutoAttach` without calling `Runtime.enable`; strict TLS verification by default (opt-in `--insecure`).
+  - Origin-validated CORS `OPTIONS` preflights and origin-checked `X-SafeExamBrowser-ConfigKeyHash` / `RequestHash` injection.
+  - State-aware HTML `<head>` scanner (skips comments, `<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<noscript>`, `<template>`, `<svg>`, and quoted attributes) accepting `text/html` and `application/xhtml+xml`.
+  - Preserves enforcing `Content-Security-Policy` headers by merging LF-normalized `'sha256-...'` hashes (cloning `default-src` into `script-src-elem` rather than widening other fetch directives).
+  - `WeakMap`-backed `Function.prototype.toString` stealth (zero own-property `toString` fingerprints), private closure-captured component reference (`--expose-cmp` opt-in), and opt-in length-only WebCrypto logging (`--log-crypto`).
+  - Origin-scoped `/__seb_console` forwarding authenticated by a 128-bit `X-Seb-Console-Token` header (`const_time_eq`), `Sec-Fetch-Site: same-origin`, `Content-Type: application/json`, 8 KiB cap, 60 msg/sec rate limit, consecutive duplicate folding, and C0/DEL/C1/BiDi sanitization.
+  - Blocks unsafe `--browser-arg` switches unless `--allow-unsafe-browser-args` is passed.
 
 ---
 
 ## Project Layout
 
-```
+```text
 cpp/
-├── build-msvc.ps1      Standalone MSVC C++26 build & smoke-test script (no CMake needed)
+├── build-msvc.ps1      Standalone MSVC C++26 build & smoke-test script
 └── src/
-    ├── main.cpp        CLI parsing, mitigations, diagnostics, cache, worker pool
-    ├── cdp.hpp         WinSock2 HTTP/WebSocket CDP proxy, JobGuard, STEALTH_JS, DEFUSER_JS
+    ├── main.cpp        CLI orchestration, worker pool, split cache coordination
+    ├── cli.hpp         Version, USAGE, output formatting, --cache-info, --check-env
+    ├── hardening.hpp   VEH handler, mitigations, privilege stripping, DACLs, diagnostics
+    ├── fs_secure.hpp   Reparse/hardlink checks, atomic user-only writes, secure readers
+    ├── ansi.hpp        TTY-aware ANSI color helpers (NO_COLOR / --no-color)
+    ├── cdp.hpp         LaunchOptions and CDP event proxy loop
+    ├── cdp_js.hpp      DEFUSER_JS, STEALTH_JS, HTML scanner, CSP merger, fast-scanner
+    ├── cdp_ws.hpp      WinSock2 HTTP/WebSocket client (WSASend, RFC 6455)
+    ├── cdp_proc.hpp    GetExtendedTcpTable PID check, JobGuard, browser discovery/lockdown
     ├── seb.hpp         SEB root detection, container unpacking, PE salt scan, tree hash
-    ├── plist.hpp       XML plist parser & canonical .NET-compatible ConfigKey serializer
+    ├── plist.hpp       XML plist parser & .NET-compatible ConfigKey serializer
     ├── inflate.hpp     RFC 1951/1952 Inflate/Gzip decompressor (slicing-by-8 CRC-32)
     ├── json.hpp        RFC 8259 JSON parser/serializer (SWAR scanning, depth guard)
     ├── num_parse.hpp   Strict finite std::from_chars floating-point parser
-    ├── win_crypto.hpp  CNG (bcrypt.dll) & crypt32.dll crypto, Base64, PE metadata
+    ├── win_crypto.hpp  CNG crypto, Base64, DPAPI, GuardedSecretBuffer, PE metadata
+    ├── win_trust.hpp   WinVerifyTrust, ETH Zürich & browser Authenticode verification
     └── win_nt.hpp      Direct ntdll.dll wrappers for files, sections, registry, waits
 ```
 
@@ -76,9 +83,9 @@ cpp/
 
 ### Prerequisites
 - **Windows 10 / 11 (x64)**
-- **Visual Studio 2022 17.10+** or **Visual Studio 2026** (IDE or Build Tools) with the **Desktop development with C++** workload.
-- **Exact Safe Exam Browser installation** matching the target portal (auto-detected from the registry / `Program Files`, or passed via `--root`).
-- **Google Chrome** or **Microsoft Edge** (required only for `--launch`).
+- **Visual Studio 2022 17.10+** or **Visual Studio 2026** (IDE or Build Tools) with **Desktop development with C++**
+- **Official Safe Exam Browser installation** matching the target portal (auto-detected or passed via `--root`)
+- **Google Chrome** or **Microsoft Edge** (required only for `--launch`)
 
 ### Compile & Verify
 
@@ -88,7 +95,11 @@ cpp/
 
 Output binary: `cpp\build-msvc\seb_keys.exe`
 
-Supported build flags: `-Configuration Debug|Release|RelWithDebInfo|MinSizeRel`, `-Std 23|26`, `-OutDir <path>`, `-DynamicRuntime`, `-Werror`, `-Analyze`, `-Asan`, `-Clean`, `-Test`.
+Build flags:
+- `-Configuration Debug|Release|RelWithDebInfo|MinSizeRel`
+- `-Std 23|26` (default: `26`)
+- `-Pgo Gen|Use` (optional profile-guided optimization)
+- `-OutDir <path>`, `-DynamicRuntime`, `-Werror`, `-Analyze`, `-Asan` (symbolized), `-Clean`, `-Test` (runs `--help`, missing-arg, and `--check-env` smoke checks)
 
 ---
 
@@ -101,13 +112,16 @@ usage: seb_keys [<seb>] [options]
 ### Quick Start
 
 ```powershell
-# Verify local SEB installation, salt extraction, browser, and cache
+# Inspect SEB install, signatures, HVCI/mitigations, browser, and cache
 .\cpp\build-msvc\seb_keys.exe --check-env
 
-# Compute ConfigKey and BrowserExamKey as JSON
+# Derive ConfigKey and BrowserExamKey as JSON with phase timings
 .\cpp\build-msvc\seb_keys.exe exam.seb --json --timing
 
-# Launch browser with CDP header proxy and console forwarding
+# Inspect .seb metadata without scanning the SEB installation
+.\cpp\build-msvc\seb_keys.exe exam.seb --info
+
+# Launch Chrome/Edge with CDP header proxy and console forwarding
 .\cpp\build-msvc\seb_keys.exe exam.seb --launch --verbose
 ```
 
@@ -120,7 +134,7 @@ usage: seb_keys [<seb>] [options]
 | `--no-cache` | Disable reading and writing the tree cache |
 | `--verify-cache` | Force SHA-256 check of cached tree blob on hit |
 | `--cache-path <path>` | Custom cache JSON path |
-| `--clear-cache` | Remove cache file (standalone or before run) |
+| `--clear-cache` | Remove cache JSON and sidecar blob file |
 
 #### Output Options
 | Flag | Description |
@@ -130,7 +144,7 @@ usage: seb_keys [<seb>] [options]
 | `--key-only <which>` | Print only `config` or `browser` key (no prefix) |
 | `--output`, `-o <path>` | Write stdout output atomically to a file |
 | `--info` | Print parsed `.seb` metadata without launching |
-| `--dump-xml` | Output decompressed plist XML |
+| `--dump-xml` | Output decompressed/decrypted plist XML |
 | `--request-hash <url>` | Print SEB config/request header hashes for `<url>` |
 | `--timing` | Print phase timing breakdown to `stderr` |
 | `--no-color` | Disable ANSI colors in terminal output |
@@ -163,7 +177,7 @@ usage: seb_keys [<seb>] [options]
 #### Diagnostics
 | Flag | Description |
 | :--- | :--- |
-| `--check-env`, `--doctor` | Inspect SEB install, browser, cache, and mitigations |
+| `--check-env`, `--doctor` | Inspect SEB install, signatures, browser, cache, HVCI, and mitigations |
 | `--cache-info` | Inspect cache file metadata and integrity |
 | `-V`, `--version` | Show version and build information |
 | `-h`, `--help` | Show CLI usage summary and exit |
